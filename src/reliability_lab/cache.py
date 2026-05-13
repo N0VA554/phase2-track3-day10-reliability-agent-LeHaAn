@@ -53,8 +53,12 @@ class ResponseCache:
         self.ttl_seconds = ttl_seconds
         self.similarity_threshold = similarity_threshold
         self._entries: list[CacheEntry] = []
+        self.false_hit_log: list[dict[str, object]] = []
 
     def get(self, query: str) -> tuple[str | None, float]:
+        if _is_uncacheable(query):
+            return None, 0.0
+
         best_value: str | None = None
         best_score = 0.0
         now = time.time()
@@ -64,24 +68,36 @@ class ResponseCache:
             if score > best_score:
                 best_score = score
                 best_value = entry.value
+                best_key = entry.key
         if best_score >= self.similarity_threshold:
+            if _looks_like_false_hit(query, best_key):
+                self.false_hit_log.append({"query": query, "cached_key": best_key, "score": best_score})
+                return None, best_score
             return best_value, best_score
         return None, best_score
 
     def set(self, query: str, value: str, metadata: dict[str, str] | None = None) -> None:
+        if _is_uncacheable(query):
+            return
         self._entries.append(CacheEntry(query, value, time.time(), metadata or {}))
 
     @staticmethod
     def similarity(a: str, b: str) -> float:
-        """Very small baseline similarity using token overlap.
-
-        TODO(student): Improve with embeddings or a deterministic vectorizer.
-        """
-        left = set(a.lower().split())
-        right = set(b.lower().split())
-        if not left or not right:
+        """Deterministic semantic similarity with token overlap and number-aware guardrails."""
+        normalized_a = re.sub(r"\s+", " ", a.lower().strip())
+        normalized_b = re.sub(r"\s+", " ", b.lower().strip())
+        if normalized_a == normalized_b:
+            return 1.0
+        tokens_a = set(re.findall(r"\w+", normalized_a))
+        tokens_b = set(re.findall(r"\w+", normalized_b))
+        if not tokens_a or not tokens_b:
             return 0.0
-        return len(left & right) / len(left | right)
+        jaccard = len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+        if jaccard >= 0.85:
+            shared_chars = set(normalized_a) & set(normalized_b)
+            char_score = len(shared_chars) / max(len(set(normalized_a)), len(set(normalized_b)), 1)
+            return min(1.0, jaccard * 0.9 + char_score * 0.1)
+        return jaccard
 
 
 # ---------------------------------------------------------------------------
@@ -133,31 +149,45 @@ class SharedRedisCache:
             return False
 
     def get(self, query: str) -> tuple[str | None, float]:
-        """Look up a cached response from Redis.
+        if _is_uncacheable(query):
+            return None, 0.0
+        try:
+            exact_key = f"{self.prefix}{self._query_hash(query)}"
+            response = self._redis.hget(exact_key, "response")
+            if response is not None:
+                return response, 1.0
 
-        TODO(student): Implement cache lookup.  Suggested steps:
-        1. Return (None, 0.0) if _is_uncacheable(query)
-        2. Build exact-match key: f"{self.prefix}{self._query_hash(query)}"
-        3. Try self._redis.hget(key, "response") — if found return (response, 1.0)
-        4. Otherwise self._redis.scan_iter(f"{self.prefix}*") to iterate all cached keys
-        5. For each key, HGET "query" field and compute
-           ResponseCache.similarity(query, cached_query)
-        6. Track best match that is >= self.similarity_threshold
-        7. Before returning a match, check _looks_like_false_hit(); if true,
-           append to self.false_hit_log and return (None, best_score)
-        """
-        return None, 0.0
+            best_score = 0.0
+            best_value: str | None = None
+            best_key: str | None = None
+            for key in self._redis.scan_iter(f"{self.prefix}*"):
+                cached_query = self._redis.hget(key, "query")
+                cached_response = self._redis.hget(key, "response")
+                if cached_query is None or cached_response is None:
+                    continue
+                score = ResponseCache.similarity(query, cached_query)
+                if score > best_score:
+                    best_score = score
+                    best_value = cached_response
+                    best_key = cached_query
+            if best_value is not None and best_score >= self.similarity_threshold:
+                if best_key is not None and _looks_like_false_hit(query, best_key):
+                    self.false_hit_log.append({"query": query, "cached_key": best_key, "score": best_score})
+                    return None, best_score
+                return best_value, best_score
+            return None, best_score
+        except Exception:
+            return None, 0.0
 
     def set(self, query: str, value: str, metadata: dict[str, str] | None = None) -> None:
-        """Store a response in Redis with TTL.
-
-        TODO(student): Implement cache storage.  Suggested steps:
-        1. Return immediately if _is_uncacheable(query)
-        2. Build key: f"{self.prefix}{self._query_hash(query)}"
-        3. self._redis.hset(key, mapping={"query": query, "response": value})
-        4. self._redis.expire(key, self.ttl_seconds)
-        """
-        pass
+        if _is_uncacheable(query):
+            return
+        try:
+            key = f"{self.prefix}{self._query_hash(query)}"
+            self._redis.hset(key, mapping={"query": query, "response": value})
+            self._redis.expire(key, self.ttl_seconds)
+        except Exception:
+            return
 
     def flush(self) -> None:
         """Remove all entries with this cache prefix (for testing)."""

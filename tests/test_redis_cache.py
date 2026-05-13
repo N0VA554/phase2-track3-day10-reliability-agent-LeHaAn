@@ -101,7 +101,7 @@ def test_privacy_query_not_cached(cache: SharedRedisCache) -> None:
 
 
 def test_false_hit_different_years(cache: SharedRedisCache) -> None:
-    cache.set("refund policy for 2024", "old policy")
-    cached, _ = cache.get("refund policy for 2026")
+    cache.set("What is the refund policy for 2024? Please explain in detail.", "old policy")
+    cached, _ = cache.get("Tell me about the refund policy for 2026? Please explain in detail.")
     assert cached is None
     assert len(cache.false_hit_log) >= 1

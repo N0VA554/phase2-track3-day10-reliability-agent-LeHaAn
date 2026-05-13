@@ -82,7 +82,7 @@ def run_scenario(config: LabConfig, queries: list[str], scenario: ScenarioConfig
         if result.cache_hit:
             metrics.cache_hits += 1
             metrics.estimated_cost_saved += 0.001
-        if result.route == "fallback":
+        if result.route.startswith("fallback:"):
             metrics.fallback_successes += 1
             metrics.successful_requests += 1
         elif result.route == "static_fallback":
@@ -116,9 +116,17 @@ def run_simulation(config: LabConfig, queries: list[str]) -> RunMetrics:
     for scenario in config.scenarios:
         result = run_scenario(config, queries, scenario)
 
-        # TODO(student): Define pass/fail criteria per scenario.
-        # Example: primary_timeout_100 passes if fallback_success_rate > 0.9
-        passed = result.successful_requests > 0
+        if scenario.name == "primary_timeout_100":
+            passed = result.fallback_success_rate >= 0.9 and result.circuit_open_count > 0
+        elif scenario.name == "primary_flaky_50":
+            passed = result.circuit_open_count > 0 and result.fallback_success_rate > 0.0
+        elif scenario.name == "all_healthy":
+            passed = result.availability >= 0.95 and result.circuit_open_count == 0
+        elif scenario.name == "cache_stale_candidate":
+            passed = result.cache_hit_rate > 0.0 and result.estimated_cost_saved > 0.0
+        else:
+            passed = result.successful_requests > 0
+
         combined.scenarios[scenario.name] = "pass" if passed else "fail"
 
         combined.total_requests += result.total_requests
@@ -136,5 +144,26 @@ def run_simulation(config: LabConfig, queries: list[str]) -> RunMetrics:
                 combined.recovery_time_ms = result.recovery_time_ms
             else:
                 combined.recovery_time_ms = (combined.recovery_time_ms + result.recovery_time_ms) / 2
+
+    if config.cache.enabled:
+        baseline = config.model_copy(deep=True)
+        baseline.cache.enabled = False
+        no_cache_result = run_scenario(baseline, queries, ScenarioConfig(name="no_cache_baseline", description="Baseline run with cache disabled"))
+        combined.scenarios["no_cache_baseline"] = "pass" if no_cache_result.total_requests > 0 else "fail"
+        combined.total_requests += no_cache_result.total_requests
+        combined.successful_requests += no_cache_result.successful_requests
+        combined.failed_requests += no_cache_result.failed_requests
+        combined.fallback_successes += no_cache_result.fallback_successes
+        combined.static_fallbacks += no_cache_result.static_fallbacks
+        combined.cache_hits += no_cache_result.cache_hits
+        combined.circuit_open_count += no_cache_result.circuit_open_count
+        combined.estimated_cost += no_cache_result.estimated_cost
+        combined.estimated_cost_saved += no_cache_result.estimated_cost_saved
+        combined.latencies_ms.extend(no_cache_result.latencies_ms)
+        if no_cache_result.recovery_time_ms is not None:
+            if combined.recovery_time_ms is None:
+                combined.recovery_time_ms = no_cache_result.recovery_time_ms
+            else:
+                combined.recovery_time_ms = (combined.recovery_time_ms + no_cache_result.recovery_time_ms) / 2
 
     return combined

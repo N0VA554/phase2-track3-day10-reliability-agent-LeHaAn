@@ -34,3 +34,6 @@ scenarios:
   - name: all_healthy
     description: "Baseline — both providers healthy"
     provider_overrides: {}
+  - name: cache_stale_candidate
+    description: "Cache should avoid stale or mis-matched hits on similar queries"
+    provider_overrides: {}
